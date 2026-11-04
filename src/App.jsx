@@ -1,27 +1,37 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
-const PG_URL = 'https://postgrest-production-5a2d.up.railway.app';
-const pgHeaders = {'Content-Type':'application/json','Accept':'application/json','Prefer':'return=representation'};
-
-const pgFetch = async (table, method='GET', filters={}, body=null) => {
-  let url = `${PG_URL}/${table}`;
-  const params = Object.entries(filters).map(([k,v])=>`${k}=eq.${v}`);
-  if(params.length) url += '?' + params.join('&');
-  const opts = {method, headers:pgHeaders};
-  if(body) opts.body = JSON.stringify(body);
-  const r = await fetch(url, opts);
-  if(!r.ok) { console.error('pgFetch error', method, table, await r.text()); return null; }
-  if(r.status===204||method==='DELETE'||method==='PATCH') return null;
-  return r.json().catch(()=>null);
+const PG_URL = import.meta.env.VITE_PG_URL || 'https://postgrest-production-5a2d.up.railway.app';
+let authToken = null;
+const setAuthToken = t => { authToken = t; };
+const pgHeaders = (extra={}) => ({'Content-Type':'application/json','Accept':'application/json','Prefer':'return=representation',...(authToken?{Authorization:'Bearer '+authToken}:{}),...extra});
+class ApiError extends Error { constructor(msg,status,code){super(msg);this.status=status;this.code=code;} }
+// Toda petición falla de verdad si el servidor falla (antes se ignoraba y la app decía "✓")
+const pgRequest = async (url, opts={}) => {
+  let r;
+  try { r = await fetch(url, {...opts, headers: opts.headers||pgHeaders()}); }
+  catch { throw new ApiError('Sin conexión con el servidor', 0); }
+  if(!r.ok){
+    let body={}; try{ body=await r.json(); }catch{ /* sin cuerpo */ }
+    const err=new ApiError(body.message||('Error del servidor '+r.status), r.status, body.code);
+    if(r.status===401&&authToken) window.dispatchEvent(new CustomEvent('areso-session-expired'));
+    throw err;
+  }
+  if(r.status===204) return null;
+  const txt=await r.text(); return txt?JSON.parse(txt):null;
 };
-
+const rpc = (fn, body={}) => pgRequest(`${PG_URL}/rpc/${fn}`, {method:'POST', body:JSON.stringify(body)});
+const pgFetch = (table, method='GET', filters={}, body=null) => {
+  let url = `${PG_URL}/${table}`;
+  const params = Object.entries(filters).map(([k,v])=>`${k}=eq.${encodeURIComponent(v)}`);
+  if(params.length) url += '?' + params.join('&');
+  else if(method==='DELETE'||method==='PATCH') throw new ApiError('Operación sin filtro bloqueada', 0); // nunca borrar/editar una tabla entera
+  return pgRequest(url, {method, headers:pgHeaders(method==='GET'||method==='POST'?{}:{Prefer:'return=minimal'}), body: body?JSON.stringify(body):undefined});
+};
 const pgSelect = async (table, filters={}, order=null, extra='') => {
   let url = `${PG_URL}/${table}?select=*`;
-  Object.entries(filters).forEach(([k,v])=>{ url += `&${k}=eq.${v}`; });
+  Object.entries(filters).forEach(([k,v])=>{ url += `&${k}=eq.${encodeURIComponent(v)}`; });
   if(order) url += `&order=${order}`;
   if(extra) url += `&${extra}`;
-  const r = await fetch(url, {headers:pgHeaders});
-  if(!r.ok) return [];
-  return r.json().catch(()=>[]);
+  return (await pgRequest(url)) || [];
 };
 
 const sb = {
@@ -41,32 +51,14 @@ const sb = {
       lt: (col,val) => { _extra+=`&${col}=lt.${val}`; return obj; },
       then: (resolve,reject) => {
         let url = `${PG_URL}/${table}?select=${_select}`;
-        Object.entries(_filters).forEach(([k,v])=>{ url+=`&${k}=eq.${v}`; });
+        Object.entries(_filters).forEach(([k,v])=>{ url+=`&${k}=eq.${encodeURIComponent(v)}`; });
         if(_order) url+=`&order=${_order}`;
         if(_extra) url+=_extra;
-        fetch(url,{headers:pgHeaders}).then(r=>r.json()).then(data=>resolve({data,error:null})).catch(reject);
+        pgRequest(url).then(data=>resolve({data,error:null}),reject);
       },
-      insert: async (body) => {
-        const r = await fetch(`${PG_URL}/${table}`, {method:'POST',headers:pgHeaders,body:JSON.stringify(body)});
-        const data = r.ok ? await r.json().catch(()=>null) : null;
-        return {data, error:r.ok?null:{message:'insert failed'}};
-      },
-      update: (body) => {
-        return {
-          eq: async (col,val) => {
-            const r = await fetch(`${PG_URL}/${table}?${col}=eq.${val}`, {method:'PATCH',headers:{...pgHeaders,'Prefer':'return=minimal'},body:JSON.stringify(body)});
-            return {data:null,error:r.ok?null:{message:'update failed'}};
-          }
-        };
-      },
-      delete: () => {
-        return {
-          eq: async (col,val) => {
-            const r = await fetch(`${PG_URL}/${table}?${col}=eq.${val}`, {method:'DELETE',headers:pgHeaders});
-            return {data:null,error:r.ok?null:{message:'delete failed'}};
-          }
-        };
-      },
+      insert: async (body) => ({data: await pgRequest(`${PG_URL}/${table}`, {method:'POST', body:JSON.stringify(body)}), error:null}),
+      update: (body) => ({ eq: async (col,val) => { await pgFetch(table,'PATCH',{[col]:val},body); return {data:null,error:null}; } }),
+      delete: () => ({ eq: async (col,val) => { await pgFetch(table,'DELETE',{[col]:val}); return {data:null,error:null}; } }),
     };
     return obj;
   }
@@ -74,34 +66,34 @@ const sb = {
 
 // Supabase helpers
 const DB = {
-  async getEmployees() { const {data}=await sb.from('areso_employees').select('*').order('created_at'); return (data||[]).map(e=>({id:e.id,name:e.name,email:e.email,pin:e.password,position:e.position,phone:e.phone,birthday:e.birthday,role:e.role,active:e.active,sickLeave:e.sick_leave||false,created:e.created_at})); },
-  async addEmployee(emp) { const {data}=await sb.from('areso_employees').insert({name:emp.name,email:emp.email,password:emp.pin,position:emp.position,phone:emp.phone,birthday:emp.birthday||null,role:emp.role||'employee',active:true}).select().single(); return data?{id:data.id,name:data.name,email:data.email,pin:data.password,position:data.position,phone:data.phone,birthday:data.birthday,role:data.role,active:data.active,created:data.created_at}:null; },
+  async getEmployees() { const {data}=await sb.from('areso_employees').select('id,name,email,position,phone,birthday,role,active,sick_leave,created_at').order('created_at'); return (data||[]).map(e=>({id:e.id,name:e.name,email:e.email,position:e.position,phone:e.phone,birthday:e.birthday,role:e.role,active:e.active,sickLeave:e.sick_leave||false,created:e.created_at})); },
+  async addEmployee(emp) { if(!/^\d{4}$/.test(emp.pin||""))throw new ApiError("El PIN debe tener 4 cifras",0); const rows=await pgRequest(`${PG_URL}/areso_employees?select=id,name,email,position,phone,birthday,role,active,sick_leave,created_at`,{method:'POST',body:JSON.stringify({name:emp.name,email:emp.email||null,position:emp.position||null,phone:emp.phone||null,birthday:emp.birthday||null,role:emp.role||'employee',active:true})}); const e=rows?.[0]; if(!e)return null; await rpc('areso_set_pin',{emp_id:String(e.id),new_pin:emp.pin}); return {id:e.id,name:e.name,email:e.email,position:e.position,phone:e.phone,birthday:e.birthday,role:e.role,active:e.active,sickLeave:e.sick_leave||false,created:e.created_at}; },
   async updateEmployee(id,fields) { const dbFields={}; if('active' in fields)dbFields.active=fields.active; if('role' in fields)dbFields.role=fields.role; if('sick_leave' in fields)dbFields.sick_leave=fields.sick_leave; await sb.from('areso_employees').update(dbFields).eq('id',id); },
-  async updatePin(id,newPin) { await sb.from('areso_employees').update({password:newPin}).eq('id',id); },
+  async setPin(id,newPin) { await rpc('areso_set_pin',{emp_id:String(id),new_pin:newPin}); },
+  async changeMyPin(current,newPin) { return rpc('areso_change_my_pin',{current_pin:current,new_pin:newPin}); },
+  async changeAdminPin(current,newPin) { return rpc('areso_change_admin_pin',{current_pin:current,new_pin:newPin}); },
+  async loginList() { const d=await rpc('areso_login_list'); return (d||[]).map(e=>({id:e.id,name:e.name,position:e.position,active:e.active})); },
+  async login(empId,pin) { return rpc('areso_login',{emp_id:String(empId),pin}); },
+  async adminLogin(pin) { return rpc('areso_admin_login',{pin}); },
+  async autoClose() { return rpc('areso_autoclose'); },
   async updateEmployeeProfile(id,f) { await sb.from('areso_employees').update({name:f.name,position:f.position,phone:f.phone,birthday:f.birthday||null,email:f.email}).eq('id',id); },
   async getClockIns(dateFrom,dateTo) { const {data}=await sb.from('areso_clockins').select('id,employee_id,type,time').gte('time',pk(dateFrom).toISOString()).lt('time',(()=>{const e=pk(dateTo);e.setDate(e.getDate()+1);return e.toISOString();})()).order('time'); return (data||[]).map(r=>({id:r.id,empId:r.employee_id,type:r.type,time:new Date(r.time).getTime(),photo:null})); },
   async getAllClockIns() { const from=new Date();from.setMonth(from.getMonth()-12);const {data}=await sb.from('areso_clockins').select('id,employee_id,type,time').gte('time',from.toISOString()).order('time'); return (data||[]).map(r=>({id:r.id,empId:r.employee_id,type:r.type,time:new Date(r.time).getTime(),photo:null})); },
-  async addClockIn(rec) { await sb.from('areso_clockins').insert({employee_id:rec.empId,type:rec.type,time:new Date(rec.time).toISOString(),photo_url:null}); },
+  async addClockIn(rec) { const {data}=await sb.from('areso_clockins').insert({employee_id:rec.empId,type:rec.type,time:new Date(rec.time).toISOString(),photo_url:null}); const r=data?.[0]; return r?{id:r.id,empId:r.employee_id,type:r.type,time:new Date(r.time).getTime(),photo:null}:{...rec,photo:null}; },
   async deleteClockIn(id) { await sb.from('areso_clockins').delete().eq('id',id); },
   async updateClockIn(id,time) { await sb.from('areso_clockins').update({time:new Date(time).toISOString()}).eq('id',id); },
   async getSchedules() { const {data}=await sb.from('areso_schedules').select('*').order('shift_index'); const scheds={};(data||[]).forEach(s=>{const key=s.employee_id+"_"+s.date_key;if(!scheds[key])scheds[key]=[];scheds[key].push({id:s.id,empId:s.employee_id,start:s.start_time,end:s.end_time,shiftIndex:s.shift_index});});return scheds; },
-  async setSchedule(empId,dateKey,start,end,shiftIndex=0) {
-    const existing = await pgSelect('areso_schedules',{employee_id:empId,date_key:dateKey,shift_index:shiftIndex});
-    if(existing&&existing.length>0){
-      await pgFetch('areso_schedules','PATCH',{id:existing[0].id},{start_time:start,end_time:end});
-    }else{
-      await pgFetch('areso_schedules','POST',{},{employee_id:empId,date_key:dateKey,start_time:start,end_time:end,shift_index:shiftIndex});
-    }
-  },
-  async deleteSchedule(empId,dateKey,shiftIndex=null) {
-    if(shiftIndex!==null){
-      const existing = await pgSelect('areso_schedules',{employee_id:empId,date_key:dateKey,shift_index:shiftIndex});
-      if(existing&&existing.length>0) await pgFetch('areso_schedules','DELETE',{id:existing[0].id});
-    } else {
-      // Delete all shifts for this employee+date
-      const existing = await pgSelect('areso_schedules',{employee_id:empId,date_key:dateKey});
-      for(const row of (existing||[])) await pgFetch('areso_schedules','DELETE',{id:row.id});
-    }
+  // Sustituye los turnos de varios días: primero guarda los nuevos y solo después borra los que sobran.
+  // entries = [{empId, dk, shifts:[{start,end},...]}]  (shifts vacío = dejar el día libre)
+  async replaceDays(entries) {
+    if(!entries.length) return;
+    const rows=[];entries.forEach(e=>e.shifts.forEach((x,i)=>rows.push({employee_id:e.empId,date_key:e.dk,start_time:x.start,end_time:x.end,shift_index:i})));
+    for(let i=0;i<rows.length;i+=200) await pgRequest(`${PG_URL}/areso_schedules?on_conflict=employee_id,date_key,shift_index`,{method:'POST',headers:pgHeaders({Prefer:'resolution=merge-duplicates,return=minimal'}),body:JSON.stringify(rows.slice(i,i+200))});
+    const emps=[...new Set(entries.map(e=>e.empId))];const dks=entries.map(e=>e.dk).sort();
+    const existing=await pgRequest(`${PG_URL}/areso_schedules?select=id,employee_id,date_key,shift_index&employee_id=in.(${emps.join(',')})&date_key=gte.${dks[0]}&date_key=lte.${dks[dks.length-1]}`)||[];
+    const want={};entries.forEach(e=>{want[e.empId+"_"+e.dk]=e.shifts.length;});
+    const del=existing.filter(r=>{const k=r.employee_id+"_"+String(r.date_key).slice(0,10);return k in want&&r.shift_index>=want[k];}).map(r=>r.id);
+    for(let i=0;i<del.length;i+=100) await pgRequest(`${PG_URL}/areso_schedules?id=in.(${del.slice(i,i+100).join(',')})`,{method:'DELETE',headers:pgHeaders({Prefer:'return=minimal'})});
   },
   async getVacations() { const {data}=await sb.from('areso_vacations').select('*').order('id',{ascending:false}); return (data||[]).map(v=>({id:v.id,empId:v.employee_id,start:v.start_date,end:v.end_date,status:v.status,notes:v.notes})); },
   async addVacation(vac) { await sb.from('areso_vacations').insert({employee_id:vac.empId,start_date:vac.start,end_date:vac.end,status:'pending',notes:vac.notes}); },
@@ -123,7 +115,6 @@ const DB = {
 };
 const DAYS=["Lunes","Martes","Miércoles","Jueves","Viernes","Sábado","Domingo"];
 const MONTHS=["Ene","Feb","Mar","Abr","May","Jun","Jul","Ago","Sep","Oct","Nov","Dic"];
-const ADMIN_PIN="0000";
 const fmtTime=d=>new Date(d).toLocaleTimeString("es-ES",{hour:"2-digit",minute:"2-digit"});
 const fmtDate=d=>pk(d).toLocaleDateString("es-ES",{day:"numeric",month:"short"});
 const fmtDateLong=d=>pk(d).toLocaleDateString("es-ES",{weekday:"long",day:"numeric",month:"short"});
@@ -294,9 +285,22 @@ export default function App(){
   const [auditLog,setAuditLog]=useState([]);
   const [editVac,setEditVac]=useState(null);
 
-  // Load all data from Supabase on mount
+  const [loadError,setLoadError]=useState(null);
+  const [loginBusy,setLoginBusy]=useState(false);
+  // Antes de entrar solo se descarga la lista de nombres (sin PINs ni datos)
+  const loadLoginList=useCallback(async()=>{
+    setLoading(true);setLoadError(null);
+    try{setEmployees(await DB.loginList());}
+    catch(e){console.error(e);setLoadError(e.message||"Sin conexión");}
+    setLoading(false);
+  },[]);
+  useEffect(()=>{loadLoginList();},[loadLoginList]);
+
+  // Tras entrar: cerrar fichajes olvidados (>14h, lo hace el servidor) y cargar datos
   const loadData=useCallback(async()=>{
+    setLoadError(null);
     try{
+      try{await DB.autoClose();}catch(e){console.error("autoclose",e);}
       const [emps,scheds,vacs,docs,anns,incs]=await Promise.all([
         DB.getEmployees(),DB.getSchedules(),DB.getVacations(),DB.getDocuments(),DB.getAnnouncements(),DB.getIncidencias()
       ]);
@@ -306,19 +310,36 @@ export default function App(){
       setDocuments(docs);
       setAnnouncements(anns);
       setIncidencias(incs);
-      // Load only today's clockins on startup, merge with existing
-      const todayRecs=await DB.getClockIns(dateKey(),dateKey());
-      setRecords(prev=>{const recs={...prev};todayRecs.forEach(r=>{const dk=dateKey(new Date(r.time));if(!recs[dk])recs[dk]=[];if(!recs[dk].find(x=>x.id===r.id))recs[dk].push(r);});return recs;});
-      // Auto-close any open shifts older than 14h
-      await autoCloseOpenShifts(emps,scheds,recs);
-    }catch(e){console.error("Error loading data:",e);}
-    setLoading(false);
+      const y=new Date();y.setDate(y.getDate()-1);
+      const recentRecs=await DB.getClockIns(dateKey(y),dateKey());
+      setRecords(prev=>{const recs={...prev};recentRecs.forEach(r=>{const dk=dateKey(new Date(r.time));if(!recs[dk])recs[dk]=[];if(!recs[dk].find(x=>x.id===r.id))recs[dk].push(r);});return recs;});
+      return true;
+    }catch(e){console.error("Error loading data:",e);setLoadError(e.message||"Sin conexión");return false;}
   },[]);
 
-  useEffect(()=>{loadData();},[loadData]);
+  const logout=()=>{setAuthToken(null);window.location.reload();};
+
+  const tryPin=async(pin)=>{
+    if(loginBusy)return;
+    setLoginBusy(true);
+    try{
+      const isAdmin=loginSelEmp==="admin";
+      const res=isAdmin?await DB.adminLogin(pin):await DB.login(loginSelEmp.id,pin);
+      if(!res?.token){flash(res?.error==="bloqueado"?"Demasiados intentos. Espera 15 minutos":"PIN incorrecto",false);setLoginPin("");return;}
+      setAuthToken(res.token);
+      setLoading(true);
+      const ok=await loadData();
+      setLoading(false);
+      if(!ok)return;
+      if(isAdmin){setView("admin");setAdminTab("live");}
+      else{const e=res.employee;setUser({id:e.id,name:e.name,email:e.email,position:e.position,phone:e.phone,birthday:e.birthday,role:e.role,active:e.active,sickLeave:e.sick_leave||false,created:e.created_at});setView("app");setPage("menu");setSub(null);}
+      setLoginPin("");setLoginSelEmp(null);
+    }catch(e){flash("❌ "+(e.message||"Error de conexión"),false);setLoginPin("");}
+    finally{setLoginBusy(false);}
+  };
 
   const loadClockIns=useCallback(async(from,to)=>{
-    const clockins=await DB.getClockIns(from,to);
+    let clockins;try{clockins=await DB.getClockIns(from,to);}catch(e){flash("❌ No se pudieron cargar los fichajes: "+e.message,false);return;}
     const recs={...records};
     clockins.forEach(r=>{const dk=dateKey(new Date(r.time));if(!recs[dk])recs[dk]=[];if(!recs[dk].find(x=>x.id===r.id))recs[dk].push(r);});
     setRecords(recs);
@@ -326,47 +347,40 @@ export default function App(){
 
   const logAudit=async(action,entity,details)=>{try{await DB.addAudit({action,entity,details});}catch(e){console.error(e);}};
 
-  // Auto-close open fichajes older than 14 hours
-  const autoCloseOpenShifts=useCallback(async(emps,scheds,recs)=>{
-    const now=Date.now();const LIMIT=14*3600000;
-    for(const emp of emps){
-      const todayRecs=(recs[dateKey()]||[]).filter(r=>r.empId===emp.id).sort((a,b)=>a.time-b.time);
-      const lastRec=todayRecs[todayRecs.length-1];
-      if(!lastRec||lastRec.type!=="in")continue;
-      if(now-lastRec.time<LIMIT)continue;
-      const raw=scheds[emp.id+"_"+dateKey()];
-      const shifts=Array.isArray(raw)?raw:raw?.start?[raw]:[];
-      const lastShift=shifts[shifts.length-1];
-      let closeTime;
-      if(lastShift?.end){const [h,m]=lastShift.end.split(":").map(Number);const t=pk(dateKey());t.setHours(h,m,0,0);closeTime=t.getTime();if(closeTime<=lastRec.time)closeTime=lastRec.time+8*3600000;}
-      else{closeTime=lastRec.time+8*3600000;}
-      if(closeTime>now)closeTime=now;
-      await DB.addClockIn({empId:emp.id,type:"out",time:closeTime,photo:null});
-      await logAudit("Salida auto-registrada","Fichajes",`${emp.name} - ${new Date(closeTime).toLocaleTimeString("es-ES",{hour:"2-digit",minute:"2-digit"})} (fichaje abierto >14h)`);
-    }
-  },[]);
-
-  // Check for app updates
+  // Aviso de versión nueva: compara con /version.json (se genera en cada despliegue)
   const [updateAvailable,setUpdateAvailable]=useState(false);
   useEffect(()=>{
-    const BUILD_ID="BUILD_"+new Date().toISOString().slice(0,10).replace(/-/g,"");
-    const stored=localStorage.getItem("areso_build");
-    if(stored&&stored!==BUILD_ID)setUpdateAvailable(true);
-    else localStorage.setItem("areso_build",BUILD_ID);
+    const check=()=>fetch("/version.json?t="+Date.now(),{cache:"no-store"}).then(r=>r.ok?r.json():null).then(v=>{if(v?.build&&v.build!==__BUILD_ID__)setUpdateAvailable(true);}).catch(()=>{});
+    check();
+    const onVis=()=>{if(document.visibilityState==="visible")check();};
+    document.addEventListener("visibilitychange",onVis);
+    return()=>document.removeEventListener("visibilitychange",onVis);
   },[]);
-  const flash=(msg,ok=true)=>{setToast({msg,ok});setTimeout(()=>setToast(null),2000);};
+  const forceUpdate=async()=>{
+    try{const regs=await navigator.serviceWorker?.getRegistrations?.()||[];await Promise.all(regs.map(r=>r.unregister()));}catch{ /* sin SW */ }
+    try{const keys=await caches.keys();await Promise.all(keys.map(k=>caches.delete(k)));}catch{ /* sin caché */ }
+    window.location.reload();
+  };
+  const toastTimer=useRef(null);
+  const flash=(msg,ok=true)=>{setToast({msg,ok});clearTimeout(toastTimer.current);toastTimer.current=setTimeout(()=>setToast(null),ok?2000:5000);};
+  // Cualquier guardado que falle avisa (antes fallaba en silencio)
+  useEffect(()=>{
+    const onErr=(ev)=>{const e=ev.reason;if(!(e instanceof ApiError))return;ev.preventDefault();if(e.status===401)return;flash("❌ No se ha guardado: "+e.message+". Inténtalo de nuevo",false);};
+    const onExpired=()=>{flash("La sesión ha caducado. Vuelve a entrar",false);setTimeout(()=>{setAuthToken(null);window.location.reload();},2500);};
+    window.addEventListener("unhandledrejection",onErr);window.addEventListener("areso-session-expired",onExpired);
+    return()=>{window.removeEventListener("unhandledrejection",onErr);window.removeEventListener("areso-session-expired",onExpired);};
+  },[]);
   const startCamera=async()=>{try{const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment"},audio:false});streamRef.current=s;setCameraOn(true);setTimeout(()=>{if(videoRef.current)videoRef.current.srcObject=s;},100);}catch{flash("Cámara no disponible",false);}};
   const stopCamera=()=>{if(streamRef.current){streamRef.current.getTracks().forEach(t=>t.stop());streamRef.current=null;}setCameraOn(false);};
   const takePhoto=()=>{if(!videoRef.current)return;const c=document.createElement("canvas");c.width=videoRef.current.videoWidth||640;c.height=videoRef.current.videoHeight||480;c.getContext("2d").drawImage(videoRef.current,0,0);setPhoto(c.toDataURL("image/jpeg",0.7));stopCamera();};
   const handleFile=e=>{const f=e.target.files?.[0];if(!f)return;const r=new FileReader();r.onload=ev=>setPhoto(ev.target.result);r.readAsDataURL(f);e.target.value="";};
   const goHome=()=>{setSub(null);stopCamera();setPhoto(null);setPage("menu");setMyClockInsData(null);};
 
-  const handleLogin=()=>{const emp=employees.find(e=>e.name.toLowerCase()===loginForm.email.toLowerCase()&&e.pin===loginForm.pin&&e.active);if(emp){setUser(emp);setView("app");setPage("menu");setSub(null);}else flash("Credenciales incorrectas",false);};
   const handleRegister=async()=>{if(!regForm.name||!regForm.email||!regForm.pin)return flash("Rellena los campos obligatorios",false);if(employees.some(e=>e.email===regForm.email))return flash("Email ya registrado",false);const emp=await DB.addEmployee({name:regForm.name,email:regForm.email,pin:regForm.pin,position:regForm.position,phone:regForm.phone,birthday:regForm.birthday,role:"employee"});if(emp){setEmployees([...employees,emp]);flash("Cuenta creada");setView("login");}else flash("Error al crear cuenta",false);};
 
   const myStatus=user?getStatus(records,user.id):"out";
   const myWorked=user?getWorked(records,user.id,dateKey()):0;
-  const confirmFichaje=async()=>{if(!photo)return flash("Foto primero",false);const dk=dateKey();const type=myStatus==="out"?"in":"out";const rec={empId:user.id,type,time:Date.now(),photo};await DB.addClockIn(rec);setRecords({...records,[dk]:[...(records[dk]||[]),rec]});flash(type==="in"?"✓ Entrada registrada":"✓ Salida registrada");setPhoto(null);loadData();};
+  const confirmFichaje=async()=>{if(!photo)return flash("Foto primero",false);const dk=dateKey();const type=myStatus==="out"?"in":"out";const rec={empId:user.id,type,time:Date.now(),photo};let saved;try{saved=await DB.addClockIn(rec);}catch(e){return flash("❌ NO se ha registrado el fichaje ("+e.message+"). Revisa la conexión y vuelve a intentarlo",false);}setRecords({...records,[dk]:[...(records[dk]||[]),saved]});flash(type==="in"?"✓ Entrada registrada":"✓ Salida registrada");setPhoto(null);loadData();};
 
   // Unread counts
   const unreadAnns=user?announcements.filter(a=>!a.readBy?.includes(user.id)).length:0;
@@ -378,44 +392,28 @@ export default function App(){
       if(e.key>="0"&&e.key<="9"){
         const next=loginPin+e.key;
         setLoginPin(next);
-        if(next.length===4){
-          if(loginSelEmp==="admin"){
-            if(next===ADMIN_PIN){setView("admin");setAdminTab("live");setLoginPin("");setLoginSelEmp(null);}
-            else{setToast({msg:"PIN incorrecto",ok:false});setTimeout(()=>setToast(null),2000);setLoginPin("");}
-          } else {
-            const match=employees.find(em=>em.id===loginSelEmp.id&&em.pin===next);
-            if(match){setUser(match);setView("app");setPage("menu");setSub(null);setLoginPin("");setLoginSelEmp(null);}
-            else{setToast({msg:"PIN incorrecto",ok:false});setTimeout(()=>setToast(null),2000);setLoginPin("");}
-          }
-        }
+        if(next.length===4)tryPin(next);
       } else if(e.key==="Backspace"){setLoginPin(p=>p.slice(0,-1));}
     };
     window.addEventListener("keydown",onKey);
     return()=>window.removeEventListener("keydown",onKey);
-  },[view,loginSelEmp,loginPin,employees]);
+  },[view,loginSelEmp,loginPin,employees,tryPin]);
 
   const Toast=toast&&<div style={{position:"fixed",top:16,left:"50%",transform:"translateX(-50%)",zIndex:999,padding:"10px 24px",borderRadius:12,fontWeight:600,fontSize:13,fontFamily:font,pointerEvents:"none",background:toast.ok?"#f0fdf4":"#fef2f2",color:toast.ok?C.green:C.red,border:`1px solid ${toast.ok?"#16a34a33":"#dc262633"}`,boxShadow:"0 4px 12px #0002"}}>{toast.msg}</div>;
 
   // ═══ LOGIN ═══
+  if(loadError&&!loading)return(<div style={{...ss.page,display:"flex",alignItems:"center",justifyContent:"center",minHeight:"100vh",padding:24}}>{CSS}{Toast}<div style={{textAlign:"center",maxWidth:320}}><div style={{fontSize:40,marginBottom:10}}>📡</div><div style={{fontSize:18,fontWeight:700,marginBottom:8}}>No se puede conectar con el servidor</div><div style={{fontFamily:font,fontSize:12,color:C.muted,marginBottom:20}}>{loadError}</div><button onClick={()=>{if(authToken){setLoading(true);loadData().then(()=>setLoading(false));}else loadLoginList();}} style={ss.btn(C.accent,"#fff")}>Reintentar</button></div></div>);
   if(loading)return(<div style={{...ss.page,display:"flex",alignItems:"center",justifyContent:"center",minHeight:"100vh"}}>{CSS}<div style={{textAlign:"center",animation:"fadeUp .4s"}}><div style={{display:"flex",justifyContent:"center",marginBottom:12}}><AresoLogo size={52} color={C.accent}/></div><div style={{fontFamily:font,fontSize:20,fontWeight:700,color:C.accent,letterSpacing:3,marginBottom:8}}>ARESO</div><div style={{fontFamily:font,fontSize:12,color:C.muted}}>Cargando...</div></div></div>);
 
   // ═══ LOGIN — profile picker ═══
   if(view==="login"){
     const activeEmps=employees.filter(e=>e.active);
     const handlePinKey=(digit)=>{
+      if(loginBusy)return;
       if(digit==="del"){setLoginPin(p=>p.slice(0,-1));return;}
       const next=loginPin+digit;
       setLoginPin(next);
-      if(next.length===4){
-        if(loginSelEmp==="admin"){
-          if(next===ADMIN_PIN){setView("admin");setAdminTab("live");setLoginPin("");setLoginSelEmp(null);}
-          else{flash("PIN incorrecto",false);setLoginPin("");}
-        } else if(loginSelEmp){
-          const match=employees.find(e=>e.id===loginSelEmp.id&&e.pin===next);
-          if(match){setUser(match);setView("app");setPage("menu");setSub(null);setLoginPin("");setLoginSelEmp(null);}
-          else{flash("PIN incorrecto",false);setLoginPin("");}
-        }
-      }
+      if(next.length===4)tryPin(next);
     };
     return(<div style={{...ss.page,minHeight:"100vh",display:"flex",flexDirection:"column"}}>{CSS}{Toast}
       {!loginSelEmp?(<div style={{flex:1,display:"flex",flexDirection:"column",animation:"fadeUp .35s"}}>
@@ -489,12 +487,13 @@ export default function App(){
     return(<div style={{...ss.page,paddingBottom:16}}>{CSS}{Toast}
       {updateAvailable&&<div style={{background:"#1e40af",color:"#fff",padding:"10px 20px",display:"flex",alignItems:"center",justifyContent:"space-between",gap:12,position:"sticky",top:0,zIndex:200}}>
         <span style={{fontFamily:font,fontSize:13,fontWeight:600}}>🔄 Hay una nueva versión de ARESO disponible</span>
-        <button onClick={()=>{localStorage.setItem("areso_build","BUILD_"+new Date().toISOString().slice(0,10).replace(/-/g,""));window.location.reload();}} style={{background:"#fff",color:"#1e40af",border:"none",borderRadius:8,padding:"6px 14px",cursor:"pointer",fontFamily:font,fontSize:12,fontWeight:700,flexShrink:0}}>Actualizar ahora</button>
+        <button onClick={forceUpdate} style={{background:"#fff",color:"#1e40af",border:"none",borderRadius:8,padding:"6px 14px",cursor:"pointer",fontFamily:font,fontSize:12,fontWeight:700,flexShrink:0}}>Actualizar ahora</button>
       </div>}<div style={{maxWidth:1100,margin:"0 auto",padding:"24px 32px 32px"}}>
       <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:16}}><div style={{display:"flex",alignItems:"center",gap:10}}><AresoLogo size={32} color={C.accent}/><div><div style={{fontFamily:font,fontSize:10,color:C.accent,letterSpacing:3}}>ARESO ADMIN</div><div style={{fontSize:20,fontWeight:700}}>Panel de gestión</div></div></div>
       <div style={{display:"flex",gap:8}}>
         <button onClick={()=>loadData()} style={{padding:"8px 14px",borderRadius:8,border:`1px solid ${C.border}`,background:C.card,color:C.accent,cursor:"pointer",fontFamily:font,fontSize:11}}>↻ Actualizar</button>
-        <button onClick={()=>{setView("login");setAdminPin("");}} style={{padding:"8px 14px",borderRadius:8,border:`1px solid ${C.border}`,background:C.card,color:C.muted,cursor:"pointer",fontFamily:font,fontSize:11}}>Salir</button>
+        <button onClick={async()=>{const cur=window.prompt("PIN de admin actual");if(!cur)return;const nw=window.prompt("Nuevo PIN de admin (4 cifras)");if(!nw)return;if(!/^\d{4}$/.test(nw))return flash("Debe tener 4 cifras",false);if(window.prompt("Repite el nuevo PIN")!==nw)return flash("No coinciden",false);const r=await DB.changeAdminPin(cur,nw);flash(r?.ok?"PIN de admin cambiado ✓":"PIN actual incorrecto",!!r?.ok);}} style={{padding:"8px 14px",borderRadius:8,border:`1px solid ${C.border}`,background:C.card,color:C.muted,cursor:"pointer",fontFamily:font,fontSize:11}}>🔑 PIN</button>
+        <button onClick={logout} style={{padding:"8px 14px",borderRadius:8,border:`1px solid ${C.border}`,background:C.card,color:C.muted,cursor:"pointer",fontFamily:font,fontSize:11}}>Salir</button>
       </div></div>
       <div style={{display:"flex",gap:4,overflowX:"auto",marginBottom:16,WebkitOverflowScrolling:"touch",scrollbarWidth:"none",msOverflowStyle:"none",marginLeft:-32,marginRight:-32,paddingLeft:32,paddingRight:32}}>{tabs.map(t=><button key={t.id} onClick={()=>{setAdminTab(t.id);setAddShift(null);setConfirmDelete(null);if(t.id==="records"){const d=new Date();d.setDate(d.getDate()-7);loadClockIns(dateKey(d),dateKey());}if(t.id==="export"){const d=new Date();d.setMonth(d.getMonth()-1);loadClockIns(dateKey(d),dateKey());}if(t.id==="audit"){DB.getAudit().then(setAuditLog).catch(()=>setAuditLog([]));}}} style={{padding:"10px 16px",borderRadius:10,border:"none",cursor:"pointer",fontFamily:font,fontSize:13,fontWeight:600,background:adminTab===t.id?C.accent:"transparent",color:adminTab===t.id?"#fff":C.muted,whiteSpace:"nowrap",flexShrink:0}}>{t.l}</button>)}</div>
 
@@ -593,13 +592,13 @@ export default function App(){
           <div style={{display:"flex",flexDirection:"column",gap:8,marginTop:8}}>
             <input placeholder="Nombre completo *" id="adm-emp-name" style={ss.input}/>
             <input placeholder="Email" id="adm-emp-email" style={ss.input}/>
-            <input placeholder="Contraseña *" type="password" id="adm-emp-pass" style={ss.input}/>
+            <input placeholder="PIN de 4 cifras *" type="password" inputMode="numeric" maxLength={4} id="adm-emp-pass" style={ss.input}/>
             <div style={{display:"flex",gap:8}}>
               <input placeholder="Puesto" id="adm-emp-pos" style={{...ss.input,flex:1}}/>
               <input placeholder="Teléfono" id="adm-emp-phone" style={{...ss.input,flex:1}}/>
             </div>
             <div><div style={{fontFamily:font,fontSize:9,color:C.dim,marginBottom:4}}>Fecha de nacimiento</div><input type="date" id="adm-emp-bday" style={ss.input}/></div>
-            <button onClick={async()=>{const n=document.getElementById("adm-emp-name").value;const p=document.getElementById("adm-emp-pass").value;if(!n||!p)return flash("Nombre y contraseña obligatorios",false);const emp=await DB.addEmployee({name:n,email:document.getElementById("adm-emp-email").value,pin:p,position:document.getElementById("adm-emp-pos").value,phone:document.getElementById("adm-emp-phone").value,birthday:document.getElementById("adm-emp-bday").value,role:"employee"});if(emp){setEmployees([...employees,emp]);document.getElementById("adm-emp-name").value="";document.getElementById("adm-emp-email").value="";document.getElementById("adm-emp-pass").value="";document.getElementById("adm-emp-pos").value="";document.getElementById("adm-emp-phone").value="";document.getElementById("adm-emp-bday").value="";flash("Trabajador creado");}else flash("Error",false);}} style={ss.btn(C.accent,"#fff")}>+ Crear trabajador</button>
+            <button onClick={async()=>{const n=document.getElementById("adm-emp-name").value;const p=document.getElementById("adm-emp-pass").value;if(!n||!/^\d{4}$/.test(p))return flash("Nombre y PIN de 4 cifras obligatorios",false);const emp=await DB.addEmployee({name:n,email:document.getElementById("adm-emp-email").value,pin:p,position:document.getElementById("adm-emp-pos").value,phone:document.getElementById("adm-emp-phone").value,birthday:document.getElementById("adm-emp-bday").value,role:"employee"});if(emp){setEmployees([...employees,emp]);document.getElementById("adm-emp-name").value="";document.getElementById("adm-emp-email").value="";document.getElementById("adm-emp-pass").value="";document.getElementById("adm-emp-pos").value="";document.getElementById("adm-emp-phone").value="";document.getElementById("adm-emp-bday").value="";flash("Trabajador creado");}else flash("Error",false);}} style={ss.btn(C.accent,"#fff")}>+ Crear trabajador</button>
           </div>
         </div>
         {/* Employee list */}
@@ -664,17 +663,19 @@ export default function App(){
               <button onClick={()=>shiftWeek(1)} style={{...ss.btn(C.card,C.muted),width:40,border:`1px solid ${C.border}`,padding:"8px",flexShrink:0}}>→</button>
               <button onClick={()=>{const n=new Date();const d=n.getDay()||7;n.setDate(n.getDate()-(d-1));setCalWeekStart(dateKey(n));}} style={{...ss.btn(C.cardLight,C.accent),width:"auto",border:`1px solid ${C.border}`,padding:"8px 10px",fontSize:11,flexShrink:0}}>Hoy</button>
               <button onClick={async()=>{
+                if(!window.confirm("¿Aplicar esta semana a todo el mes?\n\nSe sustituyen los turnos del mes de cada trabajador en los días que tiene turno esta semana (no toca días de vacaciones)."))return;
                 const wDays=[];for(let i=0;i<7;i++){const d=pk(calWeekStart);d.setDate(d.getDate()+i);wDays.push(dateKey(d));}
                 const y=pk(calWeekStart).getFullYear();const m=pk(calWeekStart).getMonth();
-                const dim=new Date(y,m+1,0).getDate();const ns={...schedules};let count=0;
+                const dim=new Date(y,m+1,0).getDate();const ns={...schedules};let count=0;const entries=[];
                 for(const emp of activeEmps){for(let d=1;d<=dim;d++){
                   const cdk=`${y}-${String(m+1).padStart(2,"0")}-${String(d).padStart(2,"0")}`;
                   const dow=pk(cdk).getDay();const dowIdx=dow===0?6:dow-1;
                   const srcDk=wDays[dowIdx];if(!srcDk)continue;if(vacations.find(v=>v.empId===emp.id&&v.status==="approved"&&v.start<=cdk&&v.end>=cdk))continue;
                   const raw=schedules[emp.id+"_"+srcDk];
                   const shifts=Array.isArray(raw)?raw:raw?.start?[raw]:[];
-                  if(shifts.length>0){await DB.deleteSchedule(emp.id,cdk);for(let si=0;si<shifts.length;si++){await DB.setSchedule(emp.id,cdk,shifts[si].start,shifts[si].end,si);}ns[emp.id+"_"+cdk]=shifts;count++;}
+                  if(shifts.length>0){entries.push({empId:emp.id,dk:cdk,shifts});ns[emp.id+"_"+cdk]=shifts;count++;}
                 }}
+                await DB.replaceDays(entries);
                 setSchedules(ns);flash(`Semana aplicada al mes (${count} turnos) ✓`);
               }} style={{...ss.btn(C.cardLight,C.green),width:"auto",border:`1px solid ${C.border}`,padding:"8px 10px",fontSize:11,flexShrink:0}}>📆 Aplicar al mes</button>
               <button onClick={()=>setScheduleView("month")} style={{...ss.btn(C.cardLight,C.muted),width:"auto",border:`1px solid ${C.border}`,padding:"8px 10px",fontSize:11,flexShrink:0}}>📆 Mes</button>
@@ -696,6 +697,15 @@ export default function App(){
                     setCopiedWeek({empId:emp.id,empName:emp.name.split(" ")[0],data});
                     flash(`✓ Semana de ${emp.name.split(" ")[0]} copiada`);
                   }} style={{fontFamily:font,fontSize:10,padding:"4px 10px",borderRadius:7,border:`1px solid ${C.purple}44`,background:copiedWeek?.empId===emp.id?C.purple+"22":"transparent",color:C.purple,cursor:"pointer",fontWeight:700,flexShrink:0}}>📋 {copiedWeek?.empId===emp.id?"Copiado":"Copiar"}</button>
+                  {copiedWeek&&<button onClick={async()=>{
+                    const days=Object.entries(copiedWeek.data).map(([i,shifts])=>({d:weekDays[parseInt(i)],shifts})).filter(x=>x.d&&!vacations.find(v=>v.empId===emp.id&&v.status==="approved"&&v.start<=x.d.date&&v.end>=x.d.date));
+                    if(!days.length)return flash("No hay días donde pegar",false);
+                    const nm=emp.name.split(" ")[0];
+                    if(!window.confirm(`¿Pegar la semana de ${copiedWeek.empName} en ${nm}?\n\n${days.map(x=>x.d.label+" "+x.d.num+": "+x.shifts.map(t=>t.start+"-"+t.end).join(" / ")).join("\n")}\n\nSe sustituyen los turnos de ${nm} en esos días.`))return;
+                    await DB.replaceDays(days.map(x=>({empId:emp.id,dk:x.d.date,shifts:x.shifts})));
+                    const ns={...schedules};days.forEach(x=>{ns[emp.id+"_"+x.d.date]=x.shifts;});setSchedules(ns);
+                    flash(`✓ Pegado en ${nm} (${days.length} días)`);
+                  }} style={{fontFamily:font,fontSize:10,padding:"4px 10px",borderRadius:7,border:"none",background:C.purple,color:"#fff",cursor:"pointer",fontWeight:700,flexShrink:0}}>📥 Pegar{copiedWeek.empId!==emp.id?` (${copiedWeek.empName})`:""}</button>}
                 </div>
                 <div style={{overflowX:"auto",WebkitOverflowScrolling:"touch"}}>
                   <div style={{display:"grid",gridTemplateColumns:"repeat(7,minmax(56px,1fr))",minWidth:392}}>
@@ -736,14 +746,16 @@ export default function App(){
         const DAY_LABELS=["D","L","M","X","J","V","S"];
         const cellW=38,nameW=110,totalW=nameW+daysInMonth*cellW;
         const copyEmpLastMonth=async(emp)=>{
+          if(!window.confirm(`¿Copiar los turnos del mes anterior a ${emp.name.split(" ")[0]}?`))return;
           const pm=month===0?11:month-1;const py=month===0?year-1:year;
           const pdim=new Date(py,pm+1,0).getDate();
-          const newScheds={...schedules};let count=0;
+          const newScheds={...schedules};let count=0;const entries=[];
           for(let d=1;d<=Math.min(pdim,daysInMonth);d++){
             const pdk=`${py}-${String(pm+1).padStart(2,"0")}-${String(d).padStart(2,"0")}`;
             const ps=schedules[emp.id+"_"+pdk];
-            if(ps){const shifts=Array.isArray(ps)?ps:ps.start?[ps]:[];if(shifts.length){const cdk=dk(d);await DB.setSchedule(emp.id,cdk,shifts[0].start,shifts[0].end);newScheds[emp.id+"_"+cdk]=shifts[0];count++;}}
+            if(ps){const shifts=Array.isArray(ps)?ps:ps.start?[ps]:[];if(shifts.length){const cdk=dk(d);entries.push({empId:emp.id,dk:cdk,shifts});newScheds[emp.id+"_"+cdk]=shifts;count++;}}
           }
+          await DB.replaceDays(entries);
           setSchedules(newScheds);flash(`${emp.name.split(" ")[0]}: ${count} turnos copiados ✓`);
         };
         return(<div style={{display:"flex",flexDirection:"column",gap:12}}>
@@ -771,7 +783,7 @@ export default function App(){
                       <div style={{fontFamily:font,fontSize:10,fontWeight:700,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{emp.name.split(" ")[0]}</div>
                       <div style={{display:"flex",gap:4}}>
                         <button onClick={()=>copyEmpLastMonth(emp)} style={{background:"none",border:"none",color:C.accent,cursor:"pointer",fontFamily:font,fontSize:7,padding:0}}>📋</button>
-                        <button onClick={async()=>{if(!window.confirm(`¿Borrar todos los turnos de ${emp.name.split(" ")[0]} en ${MONTH_NAMES[month]}?`))return;const ns={...schedules};let c=0;for(let d=1;d<=daysInMonth;d++){const cdk=dk(d);if(ns[emp.id+"_"+cdk]){await DB.deleteSchedule(emp.id,cdk);delete ns[emp.id+"_"+cdk];c++;}}setSchedules(ns);flash(`${emp.name.split(" ")[0]}: ${c} turnos borrados`);}} style={{background:"none",border:"none",color:C.red,cursor:"pointer",fontFamily:font,fontSize:7,padding:0}}>🗑</button>
+                        <button onClick={async()=>{if(!window.confirm(`¿Borrar todos los turnos de ${emp.name.split(" ")[0]} en ${MONTH_NAMES[month]}?`))return;const ns={...schedules};let c=0;const entries=[];for(let d=1;d<=daysInMonth;d++){const cdk=dk(d);if(ns[emp.id+"_"+cdk]){entries.push({empId:emp.id,dk:cdk,shifts:[]});delete ns[emp.id+"_"+cdk];c++;}}await DB.replaceDays(entries);setSchedules(ns);flash(`${emp.name.split(" ")[0]}: ${c} turnos borrados`);}} style={{background:"none",border:"none",color:C.red,cursor:"pointer",fontFamily:font,fontSize:7,padding:0}}>🗑</button>
                       </div>
                     </div>
                   </div>
@@ -912,13 +924,13 @@ export default function App(){
               <button onClick={async()=>{
                 const newShift={start:shiftForm.start,end:shiftForm.end};
                 const allShifts=[...existingShifts,newShift].sort((a,b)=>a.start.localeCompare(b.start));
-                for(let i=0;i<allShifts.length;i++){await DB.setSchedule(addShift.empId,addShift.dayKey,allShifts[i].start,allShifts[i].end,i);}
+                await DB.replaceDays([{empId:addShift.empId,dk:addShift.dayKey,shifts:allShifts}]);
                 setSchedules({...schedules,[addShift.empId+"_"+addShift.dayKey]:allShifts});
                 setAddShift(null);flash(isSplit?"Turno partido añadido ✓":"Turno guardado ✓");
               }} style={{...ss.btn(col,"#fff"),borderRadius:12,marginBottom:8,fontSize:14,fontWeight:700,padding:"13px"}}>{isSplit?"+ Añadir turno partido":"✓ Guardar este día"}</button>
               <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
-                <button onClick={async()=>{const ns={...schedules};const cd=pk(addShift.dayKey);const dw=cd.getDay()||7;const mon=new Date(cd);mon.setDate(cd.getDate()-(dw-1));for(let i=0;i<7;i++){const d=new Date(mon);d.setDate(mon.getDate()+i);const cdk=dateKey(d);await DB.setSchedule(addShift.empId,cdk,shiftForm.start,shiftForm.end);ns[addShift.empId+"_"+cdk]={start:shiftForm.start,end:shiftForm.end};}setSchedules(ns);setAddShift(null);flash("Semana aplicada ✓");}} style={{...ss.btn(C.cardLight,C.green),border:`1.5px solid ${C.green}44`,borderRadius:10,padding:"10px",fontSize:12}}>📅 Esta semana</button>
-                <button onClick={async()=>{const ns={...schedules};const y=pk(addShift.dayKey).getFullYear();const m=pk(addShift.dayKey).getMonth();const dim=new Date(y,m+1,0).getDate();for(let d=1;d<=dim;d++){const cdk=`${y}-${String(m+1).padStart(2,"0")}-${String(d).padStart(2,"0")}`;await DB.setSchedule(addShift.empId,cdk,shiftForm.start,shiftForm.end);ns[addShift.empId+"_"+cdk]={start:shiftForm.start,end:shiftForm.end};}setSchedules(ns);setAddShift(null);flash("Mes aplicado ✓");}} style={{...ss.btn(C.cardLight,C.blue),border:`1.5px solid ${C.blue}44`,borderRadius:10,padding:"10px",fontSize:12}}>📆 Todo el mes</button>
+                <button onClick={async()=>{const ns={...schedules};const ents=[];const cd=pk(addShift.dayKey);const dw=cd.getDay()||7;const mon=new Date(cd);mon.setDate(cd.getDate()-(dw-1));for(let i=0;i<7;i++){const d=new Date(mon);d.setDate(mon.getDate()+i);const cdk=dateKey(d);if(vacations.find(v=>v.empId===addShift.empId&&v.status==="approved"&&v.start<=cdk&&v.end>=cdk))continue;ents.push({empId:addShift.empId,dk:cdk,shifts:[{start:shiftForm.start,end:shiftForm.end}]});ns[addShift.empId+"_"+cdk]=[{start:shiftForm.start,end:shiftForm.end}];}await DB.replaceDays(ents);setSchedules(ns);setAddShift(null);flash("Semana aplicada ✓");}} style={{...ss.btn(C.cardLight,C.green),border:`1.5px solid ${C.green}44`,borderRadius:10,padding:"10px",fontSize:12}}>📅 Esta semana</button>
+                <button onClick={async()=>{if(!window.confirm("¿Poner este horario todos los días del mes? (no toca vacaciones)"))return;const ns={...schedules};const ents=[];const y=pk(addShift.dayKey).getFullYear();const m=pk(addShift.dayKey).getMonth();const dim=new Date(y,m+1,0).getDate();for(let d=1;d<=dim;d++){const cdk=`${y}-${String(m+1).padStart(2,"0")}-${String(d).padStart(2,"0")}`;if(vacations.find(v=>v.empId===addShift.empId&&v.status==="approved"&&v.start<=cdk&&v.end>=cdk))continue;ents.push({empId:addShift.empId,dk:cdk,shifts:[{start:shiftForm.start,end:shiftForm.end}]});ns[addShift.empId+"_"+cdk]=[{start:shiftForm.start,end:shiftForm.end}];}await DB.replaceDays(ents);setSchedules(ns);setAddShift(null);flash("Mes aplicado ✓");}} style={{...ss.btn(C.cardLight,C.blue),border:`1.5px solid ${C.blue}44`,borderRadius:10,padding:"10px",fontSize:12}}>📆 Todo el mes</button>
               </div>
             </div>
           </div>
@@ -947,8 +959,7 @@ export default function App(){
               <button onClick={async()=>{
                 const key=confirmDelete.empId+"_"+confirmDelete.dayKey;
                 const remaining=shifts.filter((_,i)=>i!==idx);
-                await DB.deleteSchedule(confirmDelete.empId,confirmDelete.dayKey);
-                for(let i=0;i<remaining.length;i++){await DB.setSchedule(confirmDelete.empId,confirmDelete.dayKey,remaining[i].start,remaining[i].end,i);}
+                await DB.replaceDays([{empId:confirmDelete.empId,dk:confirmDelete.dayKey,shifts:remaining}]);
                 if(remaining.length===0){const ns={...schedules};delete ns[key];setSchedules(ns);}
                 else{setSchedules({...schedules,[key]:remaining});}
                 setConfirmDelete(null);flash("Turno borrado");
@@ -1168,7 +1179,7 @@ export default function App(){
   return(<div style={ss.page}>{CSS}{Toast}
     {updateAvailable&&<div style={{background:"#1e40af",color:"#fff",padding:"10px 16px",display:"flex",alignItems:"center",justifyContent:"space-between",gap:12}}>
       <span style={{fontFamily:font,fontSize:12,fontWeight:600}}>🔄 Nueva versión disponible</span>
-      <button onClick={()=>{localStorage.setItem("areso_build","BUILD_"+new Date().toISOString().slice(0,10).replace(/-/g,""));window.location.reload();}} style={{background:"#fff",color:"#1e40af",border:"none",borderRadius:8,padding:"5px 12px",cursor:"pointer",fontFamily:font,fontSize:11,fontWeight:700,flexShrink:0}}>Actualizar</button>
+      <button onClick={forceUpdate} style={{background:"#fff",color:"#1e40af",border:"none",borderRadius:8,padding:"5px 12px",cursor:"pointer",fontFamily:font,fontSize:11,fontWeight:700,flexShrink:0}}>Actualizar</button>
     </div>}
     <div style={{maxWidth:720,margin:"0 auto"}}>
 
@@ -1479,12 +1490,10 @@ export default function App(){
             <input type="password" placeholder="Nuevo PIN" value={pinForm.newPin} onChange={e=>setPinForm({...pinForm,newPin:e.target.value})} style={ss.input}/>
             <input type="password" placeholder="Confirmar nuevo PIN" value={pinForm.confirm} onChange={e=>setPinForm({...pinForm,confirm:e.target.value})} style={ss.input}/>
             <button onClick={async()=>{
-              if(pinForm.current!==user.pin)return flash("PIN actual incorrecto",false);
-              if(!pinForm.newPin)return flash("El nuevo PIN no puede estar vacío",false);
+              if(!/^\d{4}$/.test(pinForm.newPin))return flash("El nuevo PIN debe tener 4 cifras",false);
               if(pinForm.newPin!==pinForm.confirm)return flash("Los PINs no coinciden",false);
-              await DB.updatePin(user.id,pinForm.newPin);
-              setUser({...user,pin:pinForm.newPin});
-              setEmployees(employees.map(e=>e.id===user.id?{...e,pin:pinForm.newPin}:e));
+              const r=await DB.changeMyPin(pinForm.current,pinForm.newPin);
+              if(!r?.ok)return flash("PIN actual incorrecto",false);
               setShowPinChange(false);setPinForm({current:"",newPin:"",confirm:""});
               flash("PIN actualizado ✓");
             }} style={ss.btn(C.accent,"#fff")}>Guardar nuevo PIN</button>
@@ -1497,7 +1506,7 @@ export default function App(){
   <div style={ss.bottomNav}>
     <button style={ss.navBtn(page==="menu"&&!sub)} onClick={goHome}>{Ic.home}<span>Menú</span></button>
     <button style={ss.navBtn(page==="profile"&&!sub)} onClick={()=>{setPage("profile");setSub(null);stopCamera();setPhoto(null);}}>{Ic.person}<span>Perfil</span></button>
-    <button style={{...ss.navBtn(false),color:C.red}} onClick={()=>{setUser(null);setView("login");stopCamera();setPhoto(null);}}>{Ic.logout}<span>Salir</span></button>
+    <button style={{...ss.navBtn(false),color:C.red}} onClick={()=>{stopCamera();logout();}}>{Ic.logout}<span>Salir</span></button>
   </div>
   </div>);
 }
