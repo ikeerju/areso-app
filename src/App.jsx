@@ -345,6 +345,26 @@ export default function App(){
     setRecords(recs);
   },[records]);
 
+  // Cierre automático: el servidor cierra los fichajes 30 min después del fin del turno.
+  // Se comprueba al entrar, cada 5 min mientras la app está abierta y al volver a ella.
+  useEffect(()=>{
+    if(view!=="admin"&&view!=="app")return;
+    const run=async()=>{
+      try{
+        const n=await DB.autoClose();
+        if(n>0){
+          const y=new Date();y.setDate(y.getDate()-1);
+          const recent=await DB.getClockIns(dateKey(y),dateKey());
+          setRecords(prev=>{const recs={...prev};recent.forEach(r=>{const dk=dateKey(new Date(r.time));if(!recs[dk])recs[dk]=[];if(!recs[dk].find(x=>x.id===r.id))recs[dk].push(r);});return recs;});
+        }
+      }catch(e){console.error("autoclose",e);}
+    };
+    const iv=setInterval(run,5*60*1000);
+    const onVis=()=>{if(document.visibilityState==="visible")run();};
+    document.addEventListener("visibilitychange",onVis);
+    return()=>{clearInterval(iv);document.removeEventListener("visibilitychange",onVis);};
+  },[view]);
+
   const logAudit=async(action,entity,details)=>{try{await DB.addAudit({action,entity,details});}catch(e){console.error(e);}};
 
   // Aviso de versión nueva: compara con /version.json (se genera en cada despliegue)
